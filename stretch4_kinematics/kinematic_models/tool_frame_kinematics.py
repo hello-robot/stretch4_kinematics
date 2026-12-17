@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pinocchio as pin
 
@@ -24,6 +26,7 @@ class ToolFrameKinematics(StretchKinematics):
         # Cache joint position limit indices and lower/upper bounds for lift & arm
         self._lift_j_id = self.model.getJointId("lift_joint")
         self._arm_j_id = self.model.getJointId("arm_l4_joint")
+        self._wrist_yaw_j_id = self.model.getJointId("wrist_yaw_joint")
 
         self._lift_idx_q = self.model.joints[self._lift_j_id].idx_q
         self._arm_idx_q = self.model.joints[self._arm_j_id].idx_q
@@ -188,6 +191,48 @@ class ToolFrameKinematics(StretchKinematics):
         v.wrist_yaw = -v.base_theta
 
         return v
+
+    def shift_arm_to_base(self, v: StretchJointVelocities, amount: float) -> StretchJointVelocities:
+        """
+        Moves part of the arm's velocity to the base, without changing how the tool moves.
+
+        This is exact, since the arm extends along the base's x axis.
+
+        Args:
+            v (StretchJointVelocities): The joint velocities.
+            amount (float): How much of the arm's velocity the base takes over, in m/s.
+
+        Returns:
+            StretchJointVelocities: The joint velocities, with a slower arm and a faster base.
+        """
+        return replace(v, arm=v.arm - amount, base_x=v.base_x + amount)
+
+    def shift_wrist_yaw_to_base(
+        self, q: StretchJointPositions, v: StretchJointVelocities, amount: float
+    ) -> StretchJointVelocities:
+        """
+        Moves part of the wrist's yaw velocity to the base, without changing how the tool moves.
+
+        The base turns around the wrist's yaw axis instead of its own, so it also has to drive. This is exact, since
+        both axes are vertical.
+
+        Args:
+            q (StretchJointPositions): The robot's joint configuration.
+            v (StretchJointVelocities): The joint velocities.
+            amount (float): How much of the wrist's yaw velocity the base takes over, in rad/s.
+
+        Returns:
+            StretchJointVelocities: The joint velocities, with a slower wrist yaw and a faster base.
+        """
+        pin.forwardKinematics(self.model, self.data, replace(q, base_x=0.0, base_y=0.0, base_theta=0.0).to_pinocchio_q())
+        x, y, _ = self.data.oMi[self._wrist_yaw_j_id].translation
+        return replace(
+            v,
+            wrist_yaw=v.wrist_yaw - amount,
+            base_theta=v.base_theta + amount,
+            base_x=v.base_x + amount * y,
+            base_y=v.base_y - amount * x,
+        )
 
     def nullspace_projection_joint_space(
         self,

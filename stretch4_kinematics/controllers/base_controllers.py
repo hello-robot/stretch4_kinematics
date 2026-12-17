@@ -1,4 +1,5 @@
 import copy
+from dataclasses import replace
 import numpy as np
 import pinocchio as pin
 
@@ -26,6 +27,84 @@ class StretchVelocityController:
             wrist_pitch=np.deg2rad(60),
             wrist_roll=np.deg2rad(60)
         )
+
+        # How fast the joints can slow down for their position limits
+        self._acceleration = StretchJointVelocities(
+            base_x=0.25,
+            base_y=0.25,
+            base_theta=2.0,
+            lift=0.3,
+            arm=0.4,
+            wrist_yaw=7.0,
+            wrist_pitch=7.0,
+            wrist_roll=7.0
+        )
+
+        # joint position limits. The base has none.
+        self._position_lower = StretchJointPositions.from_numpy(np.full(8, -np.inf))
+        self._position_upper = StretchJointPositions.from_numpy(np.full(8, np.inf))
+
+    def set_joint_limits(
+        self,
+        velocity: StretchJointVelocities = None,
+        acceleration: StretchJointVelocities = None,
+    ) -> None:
+        """
+        Replaces the speed limits and accelerations, for example with those of the robot that is being controlled.
+
+        Args:
+            velocity (StretchJointVelocities): The highest speeds, in m/s and rad/s. None keeps the current ones.
+            acceleration (StretchJointVelocities): The accelerations, in m/s^2 and rad/s^2. None keeps the current ones.
+        """
+        self._v_max_abs = velocity or self._v_max_abs
+        self._acceleration = acceleration or self._acceleration
+
+    def set_position_limits(self, lower: dict[str, float], upper: dict[str, float]) -> None:
+        """
+        Replaces the position limits of some joints. Those that are left out stay the same.
+
+        Args:
+            lower (dict[str, float]): The lowest position by joint name, in meters or radians.
+            upper (dict[str, float]): The highest position by joint name, in meters or radians.
+        """
+        self._position_lower = replace(self._position_lower, **lower)
+        self._position_upper = replace(self._position_upper, **upper)
+
+    def scale_to_velocity_limits(self, v: StretchJointVelocities) -> StretchJointVelocities:
+        """
+        Slows all joints equally, so that none exceeds its velocity limit.
+        Unlike clipping each joint, this keeps the direction in which the tool moves.
+
+        Args:
+            v (StretchJointVelocities): The desired velocity commands.
+
+        Returns:
+            StretchJointVelocities: The limited velocity commands.
+        """
+        velocities = v.to_numpy()
+        ratio = np.max(np.abs(velocities) / self._v_max_abs.to_numpy())
+        return StretchJointVelocities.from_numpy(velocities / ratio) if ratio > 1 else v
+
+    def get_joints_at_limit(self, q: StretchJointPositions, tolerance: float = 0.02) -> list[str]:
+        """
+        The joints that are at their position limits.
+
+        Args:
+            q (StretchJointPositions): The joint positions.
+            tolerance (float): How close counts as at the limit, in meters or radians.
+
+        Returns:
+            list[str]: The joint names.
+        """
+        room_lower, room_upper = self._room_to_position_limits(q)
+        return [name for name, lower, upper in zip(q.get_joint_names(), room_lower, room_upper) if min(lower, upper) < tolerance]
+
+    def _room_to_position_limits(self, q: StretchJointPositions) -> tuple[np.ndarray, np.ndarray]:
+        """
+        How far each joint can still move down and up. Negative if it is past its limit.
+        """
+        positions = q.to_numpy()
+        return positions - self._position_lower.to_numpy(), self._position_upper.to_numpy() - positions
 
     def _enforce_joint_velocity_limits(
         self,
