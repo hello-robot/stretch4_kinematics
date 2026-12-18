@@ -146,6 +146,20 @@ def test_extended_yaw(kinematics, extended_yaw, limit, direction):
         assert dq.wrist_yaw == pytest.approx(v[5], rel=0.5)
 
 
+def test_base_takes_over_more_of_a_turn_closer_to_the_yaw_limit(kinematics):
+    controller = FlyingGripperVelocityController(kinematics, yaw_blend_margin=0.4)
+    controller.set_position_limits({"wrist_yaw": -1.0}, {"wrist_yaw": 4.0})
+    shares = [controller.get_wrist_yaw_share(StretchJointPositions(wrist_yaw=yaw), -1) for yaw in (0.0, -0.6, -0.8, -1.0, -1.1)]
+    np.testing.assert_allclose(shares, [1, 1, 0.5, 0, 0], atol=1e-9)
+    assert controller.get_wrist_yaw_share(StretchJointPositions(wrist_yaw=-1.0), 1) == 1
+
+    q = StretchJointPositions(lift=0.6, arm=0.4, wrist_yaw=-1.0)
+    dq = controller.get_base_yaw_velocity(q, -1.0)
+    assert np.hypot(dq.base_x, dq.base_y) == pytest.approx(0.15)
+    twist = kinematics.forward_velocity(q, dq, TOOL)
+    assert twist[5] == pytest.approx(dq.base_theta) and dq.base_theta < 0
+
+
 def test_update_base_holds_the_tool(kinematics):
     controller = FlyingGripperVelocityController(kinematics)
     q = StretchJointPositions(base_theta=0.5, lift=0.6, arm=0.2, wrist_yaw=0.4)

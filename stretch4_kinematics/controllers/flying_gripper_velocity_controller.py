@@ -27,7 +27,7 @@ class FlyingGripperVelocityController(StretchVelocityController):
         self,
         kinematics: ToolFrameKinematics = None,
         extended_yaw: bool = True,
-        yaw_blend_margin: float = 0.8,
+        yaw_blend_margin: float = 0.4,
         max_yaw_base_speed: float = 0.15,
     ):
         """
@@ -110,6 +110,58 @@ class FlyingGripperVelocityController(StretchVelocityController):
             dq = self._enforce_joint_velocity_limits(dq)
         return dq
 
+    def extend_yaw(self, q: StretchJointPositions, dq: StretchJointVelocities) -> StretchJointVelocities:
+        """
+        Lets the base take over from the wrist's yaw joint near its limits, without changing how the tool moves.
+
+        All joints slow down equally if the base would drive around the wrist too fast.
+
+        Args:
+            q (StretchJointPositions): The current joint positions.
+            dq (StretchJointVelocities): The desired velocity commands.
+
+        Returns:
+            StretchJointVelocities: The velocity commands, with a slower wrist yaw joint near its limits.
+        """
+        shifted = self._kinematics_solver.shift_wrist_yaw_to_base(
+            q, dq, dq.wrist_yaw * (1 - self.get_wrist_yaw_share(q, dq.wrist_yaw)))
+        speed = np.hypot(shifted.base_x - dq.base_x, shifted.base_y - dq.base_y)
+        if speed > self._max_yaw_base_speed:
+            return StretchJointVelocities.from_numpy(shifted.to_numpy() * self._max_yaw_base_speed / speed)
+        return shifted
+
+    def get_wrist_yaw_share(self, q: StretchJointPositions, direction: float) -> float:
+        """
+        How much of a turn the wrist's yaw joint does itself. The base does the rest.
+
+        Args:
+            q (StretchJointPositions): The current joint positions.
+            direction (float): Positive to turn left, and negative to turn right.
+
+        Returns:
+            float: 1 away from the limits and without extended yaw, down to 0 at the limit in this direction.
+        """
+        if not self._extended_yaw or direction == 0:
+            return 1.0
+        room_lower, room_upper = self._room_to_position_limits(q)
+        return float(np.clip((room_upper if direction > 0 else room_lower)[5] / self._yaw_blend_margin, 0.0, 1.0))
+
+    def get_base_yaw_velocity(self, q: StretchJointPositions, turn: float) -> StretchJointVelocities:
+        """
+        The joint velocities with which the base turns the tool, by driving around the wrist.
+
+        Args:
+            q (StretchJointPositions): The current joint positions.
+            turn (float): How fast to turn, from -1 (right) to 1 (left) times the highest allowed speed.
+
+        Returns:
+            StretchJointVelocities: The velocity commands. Only the base moves.
+        """
+        # The base turns the tool by 1 rad/s here, while the wrist's yaw joint stands still
+        dq = self._kinematics_solver.shift_wrist_yaw_to_base(q, StretchJointVelocities(wrist_yaw=1.0), 1.0)
+        fastest = min(self._v_max_abs.base_theta, self._max_yaw_base_speed / max(np.hypot(dq.base_x, dq.base_y), 1e-6))
+        return StretchJointVelocities.from_numpy(dq.to_numpy() * turn * fastest)
+
     def update_base(
         self,
         current_pos: StretchJointPositions,
@@ -185,15 +237,10 @@ class FlyingGripperVelocityController(StretchVelocityController):
         slowest, fastest = (StretchJointVelocities.from_numpy(v) for v in (-braking_speed(room_lower), braking_speed(room_upper)))
 
         if allow_base_translation:
+            dq = self.extend_yaw(q, dq)
             if self._extended_yaw:
-                room = room_upper[5] if dq.wrist_yaw > 0 else room_lower[5]
-                share = np.clip(room / self._yaw_blend_margin, 0.0, 1.0)
-                wrist_yaw = np.clip(dq.wrist_yaw * share, slowest.wrist_yaw, fastest.wrist_yaw)
-                shifted = kinematics.shift_wrist_yaw_to_base(q, dq, dq.wrist_yaw - wrist_yaw)
-                speed = np.hypot(shifted.base_x - dq.base_x, shifted.base_y - dq.base_y)
-                dq = shifted
-                if speed > self._max_yaw_base_speed:
-                    dq = StretchJointVelocities.from_numpy(dq.to_numpy() * self._max_yaw_base_speed / speed)
+                wrist_yaw = np.clip(dq.wrist_yaw, slowest.wrist_yaw, fastest.wrist_yaw)
+                dq = kinematics.shift_wrist_yaw_to_base(q, dq, dq.wrist_yaw - wrist_yaw)
             dq = kinematics.shift_arm_to_base(dq, dq.arm - np.clip(dq.arm, slowest.arm, fastest.arm))
             dq = self.scale_to_velocity_limits(dq)
 
