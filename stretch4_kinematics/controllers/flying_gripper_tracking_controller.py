@@ -19,20 +19,45 @@ class FlyingGripperTrackingState(Enum):
 
 
 class FlyingGripperTrackingController(StretchTrackingController):
-    def __init__(self):
+    def __init__(
+        self,
+        velocity_controller: FlyingGripperVelocityController = None,
+        translation_tolerance: float = 0.01,
+        rotation_tolerance: float = np.deg2rad(2.0),
+        max_linear_speed: float = np.inf,
+        max_angular_speed: float = np.inf,
+        linear_deceleration: float = np.inf,
+        angular_deceleration: float = np.inf,
+    ):
         """
         Initializes the FlyingGripperController, setting up the PID gains,
         integration states, deadband thresholds, and the internal velocity controller.
+
+        Args:
+            velocity_controller (FlyingGripperVelocityController): The velocity controller, to share one that is
+                already set up.
+            translation_tolerance (float): How close the position has to be to finish, in meters.
+            rotation_tolerance (float): How close the orientation has to be to finish, in radians.
+            max_linear_speed (float): The highest speed of the target frame, in m/s.
+            max_angular_speed (float): The highest rotation speed of the target frame, in rad/s.
+            linear_deceleration (float): How fast the target frame may slow down near the target, in m/s^2.
+            angular_deceleration (float): How fast its rotation may slow down near the target, in rad/s^2.
         """
         super().__init__()
-        self._velocity_controller = FlyingGripperVelocityController()
+        self._velocity_controller = velocity_controller or FlyingGripperVelocityController()
         # Keep references for backward compatibility / internal calculations
         self._kinematics_solver = self._velocity_controller._kinematics_solver
         self._state = FlyingGripperTrackingState.IDLE
 
         # task params
-        self._translation_tolerance = 0.01  # meters
-        # self._rotation_tolerance = np.deg2rad(2.0)  # rad  # UNUSED
+        self._translation_tolerance = translation_tolerance  # meters
+        self._rotation_tolerance = rotation_tolerance  # rad
+        self._max_speed = (max_linear_speed, max_angular_speed)
+        self._deceleration = (linear_deceleration, angular_deceleration)
+
+        # How far the target frame was from the target in the last update
+        self.translation_error = np.inf  # meters
+        self.rotation_error = np.inf  # rad
 
         # control params
         self._control_gain = 0.5
@@ -78,6 +103,18 @@ class FlyingGripperTrackingController(StretchTrackingController):
             0.025,
             0.025,
         ])
+
+    def set_gains(self, kp: float, kd: float = 0.0, ki: float = 0.0) -> None:
+        """
+        Replaces the PID gains with the same ones for every axis, and the control gain with 1.
+
+        Args:
+            kp (float): The proportional gain, in 1/s.
+            kd (float): The derivative gain.
+            ki (float): The integral gain.
+        """
+        self._control_gain = 1.0
+        self._kp, self._kd, self._ki = np.full(6, kp), np.full(6, kd), np.full(6, ki)
 
     def reset(self) -> None:
         """
@@ -164,6 +201,25 @@ class FlyingGripperTrackingController(StretchTrackingController):
         
         return velocity
 
+    def _limit_speed(self, velocity: np.ndarray) -> np.ndarray:
+        """
+        Limits the speed and the rotation speed, and slows down in time to stop at the target.
+
+        Args:
+            velocity (np.ndarray): The velocity vector.
+
+        Returns:
+            np.ndarray: The velocity vector.
+        """
+        velocity = velocity.copy()
+        errors = (self.translation_error, self.rotation_error)
+        for part, error, max_speed, deceleration in zip((slice(0, 3), slice(3, 6)), errors, self._max_speed, self._deceleration):
+            speed = np.linalg.norm(velocity[part])
+            limit = max_speed if np.isinf(deceleration) else min(max_speed, np.sqrt(2 * deceleration * error))
+            if speed > limit:
+                velocity[part] *= limit / speed
+        return velocity
+
     def _apply_deadband(
         self,
         velocity: np.ndarray,
@@ -194,6 +250,8 @@ class FlyingGripperTrackingController(StretchTrackingController):
         target_xyz: np.ndarray = None,
         target_quat: np.ndarray = None,
         target_rpy: np.ndarray = None,
+        target_frame: str = "tool_attachment_site_link",
+        allow_base_translation: bool = True,
     ) -> tuple[StretchJointVelocities, FlyingGripperTrackingState]:
         """
         Core update loop for the flying gripper controller.
@@ -206,6 +264,8 @@ class FlyingGripperTrackingController(StretchTrackingController):
             target_xyz (np.ndarray, optional): The desired position of the target frame in the world frame.
             target_quat (np.ndarray, optional): The desired orientation of the target frame as a quaternion (scalar-last: [x, y, z, w]).
             target_rpy (np.ndarray, optional): The desired orientation of the target frame as RPY angles (radians).
+            target_frame (str): The name of the frame to move to the target pose.
+            allow_base_translation (bool): Whether the base may drive. If False, it only rotates.
 
         Returns:
             A tuple containing:
@@ -221,11 +281,12 @@ class FlyingGripperTrackingController(StretchTrackingController):
         )
 
         # compute error and check termination
-        error, d_error, i_error = self._compute_error(dt, current_pos, target_pose)
-        translation_err = np.linalg.norm(error[:3])
+        error, d_error, i_error = self._compute_error(dt, current_pos, target_pose, target_frame)
+        self.translation_error = float(np.linalg.norm(error[:3]))
+        self.rotation_error = float(np.linalg.norm(error[3:]))
 
         # check if finished
-        if translation_err < self._translation_tolerance:
+        if self.translation_error < self._translation_tolerance and self.rotation_error < self._rotation_tolerance:
             self._state = FlyingGripperTrackingState.FINISH
             return StretchJointVelocities(), self._state
         else:
@@ -233,6 +294,7 @@ class FlyingGripperTrackingController(StretchTrackingController):
 
         # compute desired velocity
         v_desired = self._apply_gains(error, d_error, i_error)
+        v_desired = self._limit_speed(v_desired)
         v_desired = self._apply_deadband(v_desired)
 
         # delegate to direct velocity controller
@@ -241,7 +303,9 @@ class FlyingGripperTrackingController(StretchTrackingController):
             current_pos,
             current_vel,
             v_desired,
-            wrist_lookahead_gain=self._wrist_jog_lookahead_gain
+            wrist_lookahead_gain=self._wrist_jog_lookahead_gain,
+            target_frame=target_frame,
+            allow_base_translation=allow_base_translation,
         )
 
         return dq_limited, self._state

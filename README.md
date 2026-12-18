@@ -282,7 +282,12 @@ The physical configuration of Stretch 4 is mapped into structured classes:
 
 ### Interfaces & Controllers (`stretch4_kinematics.controllers` & `stretch_interface.py`)
 *   **`StretchInterface`:** High-level API to interact with `RobotClient`. It converts raw dictionary updates to `StretchJointPositions`/`StretchJointVelocities`, handles relative odometry offsets, and safety-clips velocity commands.
-*   **`FlyingGripperTrackingController`:** A closed-loop PID controller tracking 6-DOF Cartesian poses. It computes task-space errors and pipes them into `ToolFrameKinematics` to yield safe joint velocity controls.
+*   **`FlyingGripperVelocityController`:** Turns a 6D velocity of the tool into joint velocities, within the joints' limits.
+    *   All joints slow down equally at the speed limits, so the tool keeps its direction.
+    *   Near the limits of the arm and the wrist's yaw joint, the base takes over. For yaw ("extended yaw"), it drives around the wrist. Turn this off with `extended_yaw=False`, or pass `allow_base_translation=False` to `update()` to keep the base from driving at all.
+    *   `update_base()` drives the base while the tool holds still.
+    *   `set_joint_limits()` and `set_position_limits()` replace the default limits, for example with those that the robot reports.
+*   **`FlyingGripperTrackingController`:** A closed-loop PID controller tracking 6-DOF Cartesian poses. It computes task-space errors and pipes them into `FlyingGripperVelocityController` to yield safe joint velocity controls. It finishes once both the position and the orientation are within tolerance.
 
 ---
 
