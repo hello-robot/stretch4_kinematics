@@ -37,6 +37,22 @@ def test_forward_kinematics_consistency():
     assert np.allclose(pin_trans, yourdfpy_trans, atol=1e-4)
 
 
+
+def test_tool_name_selects_the_tool_model():
+    q = StretchJointPositions(lift=0.8, arm=0.2)
+    sg4 = ToolFrameKinematics()
+    pg4 = ToolFrameKinematics(tool_name="eoa_wrist_dw4_tool_pg4")
+    nil = ToolFrameKinematics(tool_name="eoa_wrist_dw4_tool_nil")
+    assert sg4.tool_name == "eoa_wrist_dw4_tool_sg4" and pg4.tool_name == "eoa_wrist_dw4_tool_pg4"
+
+    # The wrist is the same with every tool, but each tool has its own grasp center, and a bare wrist has none.
+    for kinematics in (pg4, nil):
+        assert np.allclose(kinematics.forward(q, "tool_attachment_site_link").homogeneous,
+                           sg4.forward(q, "tool_attachment_site_link").homogeneous)
+    assert not np.allclose(pg4.forward(q, "grasp_center_link").translation,
+                           sg4.forward(q, "grasp_center_link").translation)
+    assert not nil.model.existFrame("grasp_center_link")
+
 def test_tool_frame_kinematics_solvers():
     solver = ToolFrameKinematics()
     q_init = StretchJointPositions(arm=0.2, lift=0.5)
